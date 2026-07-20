@@ -1,0 +1,182 @@
+import AppKit
+import Vision
+import CoreGraphics
+
+@MainActor
+final class ChatMonitor {
+    private weak var model: AssistantModel?
+    private var timer: Timer?
+    private var isChecking = false
+    private var stableText = ""
+    private var requestedPermission = false
+    private var pendingGeneration: Task<Void, Never>?
+    private var pendingGenerationID = UUID()
+    private var observedSessionID = UUID()
+
+    init(model: AssistantModel) {
+        self.model = model
+    }
+
+    func start() {
+        timer?.invalidate()
+        timer = .scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.checkForNewMessages() }
+        }
+        Task { await checkForNewMessages() }
+    }
+
+    private func checkForNewMessages() async {
+        guard let model else { return }
+        if observedSessionID != model.monitorSessionID {
+            observedSessionID = model.monitorSessionID
+            stableText = ""
+            pendingGeneration?.cancel()
+            model.countdownRemaining = nil
+        }
+        model.enforceAutomaticTimeLimit()
+        guard model.autoReadEnabled, !model.isStartingChat, !model.isLoading, !isChecking else { return }
+        guard CGPreflightScreenCaptureAccess() else {
+            model.monitorStatus = "需要屏幕录制权限"
+            if !requestedPermission {
+                requestedPermission = true
+                _ = CGRequestScreenCaptureAccess()
+            }
+            return
+        }
+
+        isChecking = true
+        defer { isChecking = false }
+        do {
+            guard let text = try await WeChatOCRService.readCurrentConversation(), !text.isEmpty else {
+                model.monitorStatus = "等待微信聊天窗口"
+                return
+            }
+            model.currentOCRPreview = text
+            model.monitorStatus = "正在监听新消息"
+
+            if stableText.isEmpty {
+                stableText = text
+                return
+            }
+            guard text != stableText else { return }
+
+            // Every visible message change restarts the quiet-period countdown.
+            stableText = text
+            let latestLine = text.split(separator: "\n").last.map(String.init) ?? ""
+            guard latestLine.hasPrefix("对方：") else {
+                model.monitorStatus = "等待对方回复"
+                return
+            }
+            model.registerIncomingReply()
+            model.suggestions = []
+            scheduleGeneration(for: text, model: model)
+        } catch {
+            model.monitorStatus = "识别失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func scheduleGeneration(for text: String, model: AssistantModel) {
+        pendingGeneration?.cancel()
+        let generationID = UUID()
+        pendingGenerationID = generationID
+        let minimum = max(1, min(model.replyDelayMinimum, 120))
+        let maximum = max(minimum, min(model.replyDelayMaximum, 120))
+        let delay = Int.random(in: minimum...maximum)
+        model.monitorStatus = "等待对方发完"
+        model.countdownRemaining = delay
+        pendingGeneration = Task { @MainActor [weak model] in
+            guard let model else { return }
+            for remaining in stride(from: delay, through: 1, by: -1) {
+                guard !Task.isCancelled, self.pendingGenerationID == generationID, model.autoReadEnabled else {
+                    if self.pendingGenerationID == generationID { model.countdownRemaining = nil }
+                    return
+                }
+                model.countdownRemaining = remaining
+                try? await Task.sleep(for: .seconds(1))
+            }
+            guard !Task.isCancelled, self.pendingGenerationID == generationID, model.autoReadEnabled else { return }
+            guard model.canStartAutomaticTurn() else { return }
+            model.countdownRemaining = nil
+            model.context = text
+            model.recordConversation(text, source: "OCR 自动识别")
+            model.monitorStatus = "正在生成回复"
+            await model.generate(isAutomatic: true)
+            model.finishAutomaticTurn()
+            guard !Task.isCancelled, self.pendingGenerationID == generationID else { return }
+            model.monitorStatus = "正在监听新消息"
+        }
+    }
+}
+
+enum WeChatOCRService {
+    static func readCurrentConversation() async throws -> String? {
+        guard let windowID = weChatWindowID(),
+              let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution]) else {
+            return nil
+        }
+
+        // Keep the chat pane and exclude the composer at the bottom.
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let cropRect = CGRect(x: width * 0.25, y: height * 0.27, width: width * 0.75, height: height * 0.68).integral
+        guard let chatImage = image.cropping(to: cropRect) else { return nil }
+
+        return try await Task.detached(priority: .utility) {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["zh-Hans", "en-US"]
+            request.usesLanguageCorrection = true
+            let handler = VNImageRequestHandler(cgImage: chatImage, options: [:])
+            try handler.perform([request])
+            let lines = (request.results ?? [])
+                .compactMap { observation -> (CGFloat, CGFloat, CGFloat, String)? in
+                    guard let candidate = observation.topCandidates(1).first,
+                          candidate.confidence >= 0.55,
+                          let text = cleanRecognizedText(candidate.string) else { return nil }
+                    return (observation.boundingBox.midY, observation.boundingBox.minX, observation.boundingBox.midX, text)
+                }
+                .sorted { lhs, rhs in
+                    abs(lhs.0 - rhs.0) > 0.025 ? lhs.0 > rhs.0 : lhs.1 < rhs.1
+                }
+                .map { line in
+                    let speaker = line.2 < 0.48 ? "对方" : (line.2 > 0.52 ? "我" : "记录")
+                    return "\(speaker)：\(line.3)"
+                }
+            return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }.value
+    }
+
+    private static func cleanRecognizedText(_ rawText: String) -> String? {
+        let text = rawText
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        // Ignore avatar edges, bubble tails and toolbar icons recognized as strings such as "∞~".
+        let meaningful = text.range(
+            of: #"[A-Za-z0-9\u4E00-\u9FFF]"#,
+            options: .regularExpression
+        ) != nil
+        guard meaningful else { return nil }
+
+        // Extremely repetitive OCR fragments are usually UI decoration, not a chat message.
+        let compact = text.filter { !$0.isWhitespace }
+        if compact.count >= 4, Set(compact).count == 1 { return nil }
+        return text
+    }
+
+    private static func weChatWindowID() -> CGWindowID? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for window in windows {
+            let owner = (window[kCGWindowOwnerName as String] as? String ?? "").lowercased()
+            let layer = window[kCGWindowLayer as String] as? Int ?? -1
+            guard (owner == "wechat" || owner == "微信"), layer == 0 else { continue }
+            if let number = window[kCGWindowNumber as String] as? NSNumber {
+                return CGWindowID(number.uint32Value)
+            }
+        }
+        return nil
+    }
+}
