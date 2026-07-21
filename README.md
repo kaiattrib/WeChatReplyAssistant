@@ -2,7 +2,7 @@
 
 一个运行在 macOS 上的微信 AI 回复助手。它以悬浮窗贴在微信输入区附近，通过本机 OCR 识别当前聊天内容，接入 OpenAI 兼容模型或火山引擎方舟，生成多条不同语气的回复建议。你可以只查看建议、点击填入输入框，也可以在确认稳定后开启自动填入和自动发送。
 
-![WeChat Reply Assistant floating panel](docs/assets/hero.png)
+![WeChat Reply Assistant floating panel](docs/assets/hero.svg)
 
 ## 功能亮点
 
