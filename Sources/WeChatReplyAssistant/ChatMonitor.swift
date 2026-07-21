@@ -109,6 +109,14 @@ final class ChatMonitor {
 }
 
 enum WeChatOCRService {
+    private struct OCRLine {
+        let minX: CGFloat
+        let maxX: CGFloat
+        let midX: CGFloat
+        let midY: CGFloat
+        let text: String
+    }
+
     static func readCurrentConversation() async throws -> String? {
         guard let windowID = weChatWindowID(),
               let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution]) else {
@@ -129,21 +137,36 @@ enum WeChatOCRService {
             let handler = VNImageRequestHandler(cgImage: chatImage, options: [:])
             try handler.perform([request])
             let lines = (request.results ?? [])
-                .compactMap { observation -> (CGFloat, CGFloat, CGFloat, String)? in
+                .compactMap { observation -> OCRLine? in
                     guard let candidate = observation.topCandidates(1).first,
                           candidate.confidence >= 0.55,
                           let text = cleanRecognizedText(candidate.string) else { return nil }
-                    return (observation.boundingBox.midY, observation.boundingBox.minX, observation.boundingBox.midX, text)
+                    return OCRLine(
+                        minX: observation.boundingBox.minX,
+                        maxX: observation.boundingBox.maxX,
+                        midX: observation.boundingBox.midX,
+                        midY: observation.boundingBox.midY,
+                        text: text
+                    )
                 }
                 .sorted { lhs, rhs in
-                    abs(lhs.0 - rhs.0) > 0.025 ? lhs.0 > rhs.0 : lhs.1 < rhs.1
+                    abs(lhs.midY - rhs.midY) > 0.025 ? lhs.midY > rhs.midY : lhs.minX < rhs.minX
                 }
                 .map { line in
-                    let speaker = line.2 < 0.48 ? "对方" : (line.2 > 0.52 ? "我" : "记录")
-                    return "\(speaker)：\(line.3)"
+                    return "\(speaker(for: line))：\(line.text)"
                 }
             return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
         }.value
+    }
+
+    private static func speaker(for line: OCRLine) -> String {
+        // WeChat's incoming bubbles are left aligned and outgoing bubbles are right aligned.
+        // Text boxes can be wide, so use both edges before falling back to the center point.
+        if line.minX < 0.30, line.midX < 0.62 { return "对方" }
+        if line.maxX > 0.70, line.minX > 0.25 { return "我" }
+        if line.midX <= 0.50 { return "对方" }
+        if line.midX >= 0.58 { return "我" }
+        return "记录"
     }
 
     private static func cleanRecognizedText(_ rawText: String) -> String? {

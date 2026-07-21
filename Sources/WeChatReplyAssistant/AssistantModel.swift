@@ -237,7 +237,7 @@ final class AssistantModel: ObservableObject {
     }
 
     func recordConversation(_ text: String, source: String) {
-        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanText = normalizedConversationText(text, source: source)
         guard !cleanText.isEmpty else { return }
         if conversationHistory.last?.text == cleanText && conversationHistory.last?.source == source { return }
         conversationHistory.append(.init(id: UUID(), createdAt: Date(), source: source, text: cleanText, profileID: selectedChatProfileID))
@@ -246,6 +246,25 @@ final class AssistantModel: ObservableObject {
         if let data = try? JSONEncoder().encode(conversationHistory) {
             UserDefaults.standard.set(data, forKey: "conversationHistory")
         }
+    }
+
+    private func normalizedConversationText(_ text: String, source: String) -> String {
+        let lines = text
+            .split(separator: "\n")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return "" }
+        guard source == "OCR 自动识别" || source == "主动开场" else {
+            return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return lines.map { line in
+            if line.hasPrefix("我：") || line.hasPrefix("对方：") || line.hasPrefix("记录：") { return line }
+            if line.hasPrefix("我:") { return "我：\(line.dropFirst(2).trimmingCharacters(in: .whitespacesAndNewlines))" }
+            if line.hasPrefix("对方:") { return "对方：\(line.dropFirst(3).trimmingCharacters(in: .whitespacesAndNewlines))" }
+            return "记录：\(line)"
+        }
+        .joined(separator: "\n")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func toggleMessageMonitoring() {
