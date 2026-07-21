@@ -123,10 +123,11 @@ enum WeChatOCRService {
             return nil
         }
 
-        // Keep the chat pane and exclude the composer at the bottom.
+        // Keep only the message timeline. The composer starts around the lower third
+        // of the WeChat window, and any draft text there must not become chat history.
         let width = CGFloat(image.width)
         let height = CGFloat(image.height)
-        let cropRect = CGRect(x: width * 0.25, y: height * 0.27, width: width * 0.75, height: height * 0.68).integral
+        let cropRect = CGRect(x: width * 0.25, y: height * 0.13, width: width * 0.75, height: height * 0.55).integral
         guard let chatImage = image.cropping(to: cropRect) else { return nil }
 
         return try await Task.detached(priority: .utility) {
