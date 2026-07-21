@@ -33,7 +33,7 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/YOUR_NAME/WeChatReplyAssistant.git
+git clone https://github.com/kaiattrib/WeChatReplyAssistant.git
 cd WeChatReplyAssistant
 swift run
 ```
